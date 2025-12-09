@@ -296,3 +296,127 @@ int main(){
 // gdb -p <pid> 是定位死锁的唯一可靠工具，核心用 info threads 和 thread apply all bt；
 // 修复死锁的关键是打破循环等待（统一锁顺序）或打破持有并等待（std::lock）；
 // 后续调试优先用 gdb，避免再混淆父进程（如 42676 是 bash，不是 test）。
+
+
+
+// $ pstack 87746
+// Thread 3 (Thread 0x7f60a610a700 (LWP 87747)):
+// #0  0x0000003720e0da1d in __lll_lock_wait () from /lib64/libpthread.so.0
+// #1  0x0000003720e093ca in _L_lock_829 () from /lib64/libpthread.so.0
+// #2  0x0000003720e09298 in pthread_mutex_lock () from /lib64/libpthread.so.0
+// #3  0x0000000000400725 in threadA_proc ()
+// #4  0x0000003720e07893 in start_thread () from /lib64/libpthread.so.0
+// #5  0x00000037206f4bfd in clone () from /lib64/libc.so.6
+// Thread 2 (Thread 0x7f60a5709700 (LWP 87748)):
+// #0  0x0000003720e0da1d in __lll_lock_wait () from /lib64/libpthread.so.0
+// #1  0x0000003720e093ca in _L_lock_829 () from /lib64/libpthread.so.0
+// #2  0x0000003720e09298 in pthread_mutex_lock () from /lib64/libpthread.so.0
+// #3  0x0000000000400792 in threadB_proc ()
+// #4  0x0000003720e07893 in start_thread () from /lib64/libpthread.so.0
+// #5  0x00000037206f4bfd in clone () from /lib64/libc.so.6
+// Thread 1 (Thread 0x7f60a610c700 (LWP 87746)):
+// #0  0x0000003720e080e5 in pthread_join () from /lib64/libpthread.so.0
+// #1  0x0000000000400806 in main ()
+
+// ....
+
+// $ pstack 87746
+// Thread 3 (Thread 0x7f60a610a700 (LWP 87747)):
+// #0  0x0000003720e0da1d in __lll_lock_wait () from /lib64/libpthread.so.0
+// #1  0x0000003720e093ca in _L_lock_829 () from /lib64/libpthread.so.0
+// #2  0x0000003720e09298 in pthread_mutex_lock () from /lib64/libpthread.so.0
+// #3  0x0000000000400725 in threadA_proc ()
+// #4  0x0000003720e07893 in start_thread () from /lib64/libpthread.so.0
+// #5  0x00000037206f4bfd in clone () from /lib64/libc.so.6
+// Thread 2 (Thread 0x7f60a5709700 (LWP 87748)):
+// #0  0x0000003720e0da1d in __lll_lock_wait () from /lib64/libpthread.so.0
+// #1  0x0000003720e093ca in _L_lock_829 () from /lib64/libpthread.so.0
+// #2  0x0000003720e09298 in pthread_mutex_lock () from /lib64/libpthread.so.0
+// #3  0x0000000000400792 in threadB_proc ()
+// #4  0x0000003720e07893 in start_thread () from /lib64/libpthread.so.0
+// #5  0x00000037206f4bfd in clone () from /lib64/libc.so.6
+// Thread 1 (Thread 0x7f60a610c700 (LWP 87746)):
+// #0  0x0000003720e080e5 in pthread_join () from /lib64/libpthread.so.0
+// #1  0x0000000000400806 in main ()
+
+//发现都陷入了wait 死锁了
+
+
+//破坏掉其中一个条件就可以了 解决死锁
+
+//1.加锁顺序一致 让线程t1和线程t2都按照先加锁mutex1再加锁mutex2的顺序来加锁
+//线程 B 函数，同线程 A 一样，先获取互斥锁 A，然后获取互斥锁 B
+// void *threadB_proc(void *data)
+// {
+//     printf("thread B waiting get ResourceA \n");
+//     pthread_mutex_lock(&mutex_A);
+//     printf("thread B got ResourceA \n");
+    
+//     sleep(1);
+    
+//     printf("thread B waiting  get ResourceB \n");
+//     pthread_mutex_lock(&mutex_B);
+//     printf("thread B got ResourceB \n");
+    
+//     pthread_mutex_unlock(&mutex_B);
+//     pthread_mutex_unlock(&mutex_A);
+//     return (void *)0;
+// }
+
+
+
+//各自锁
+
+//互斥 、 自旋
+//互斥加锁失败释放CPU给其他线程
+//自旋加锁失败进入忙等待CPU空转等待
+
+//当互斥锁加锁失败释放CPU给其他线程是内核做的，这就涉及到了用户态到内核态的切换，然后切换线程，线程状态变更等，也就切换了上下文，对性能有一定的损耗
+//上下文切换的耗时有人统计 大概 几十纳秒到几微妙之间，如果你锁住的代码执行时间比较短，那么可能上下文切换的时候都比你等锁的时间长
+//所以如果确定被锁的临界资源 很快就能进入访问 就应该使用自旋锁 而不是互斥锁
+//自旋锁是通过CPU提供的CAS函数，在用户态完成加锁解锁操作，不产生线程上下文切换
+//一般的加锁步骤：查看锁状态，空闲则下一步-》把锁设置线程私有
+//CAS则是合并成了一条硬件指令，形成原子指令
+
+//单核CPU下 自旋锁发现锁没释放就循环检查，一直占用CPU 时间片到了 从运行变就绪
+//此时内核调度下一个线程 仍然可能选到他 其他线程得不到执行 无法释放锁 他呢，因为一直得不到锁 一直自旋占用CPU 无法保证其他的线程得到执行
+//而互斥 得不到锁就陷入阻塞切换其他线程了 互斥锁内部维护了一个等待队列   锁释放后就唤醒这个队列的线程
+
+
+
+//读写锁
+//读多写少 TODO...
+
+
+
+//悲观锁 认为可能容易冲突 每次访问都上锁
+
+//乐观锁 认为冲突少 修改完共享资源 再验证这段时间有没有冲突，没有其他线程在修改 就操作完成，有就放弃这次操作
+//放弃后重试虽然成本大，但是如果冲突概率足够低 总体还是可以的
+
+//乐观锁就是先改完了再说，不管三七二十一 乐观锁全程不加锁 所以也叫无锁编程
+
+//git就是用到了乐观锁思想，先修改完 合并发现冲突再停止 重新修改 提交
+
+//乐观锁和悲观锁可以理解成一种理解，并没有实际的锁载体，是一种编程思维方式 是一种策略
+
+//如果确定冲突概率很低而且如果加锁 成本很大的情况下 才采用乐观锁 无锁编程
+
+
+
+//开发中最常见的就是互斥锁了
+//互斥 自旋 读写都属于悲观锁
+
+//CAS不是乐观锁吗，为什么基于CAS实现的自旋锁是悲观锁？
+//乐观锁先修改同步资源 再验证有没有冲突
+//悲观锁是修改共享资源前，都先加锁 防止竞争
+//自旋锁基于CAS+while循环 产生自旋效果 但自旋锁需要先拿到锁 所以属于悲观锁
+
+
+// CAS 是乐观锁的核心实现方式（不是 “是不是”，而是 “乐观锁靠 CAS 落地”）；
+// CAS 底层不需要软件锁（比如 std::mutex 那种用户态 / 内核态锁），
+// 其原子性由 CPU 硬件指令直接保证—— 底层的 “锁” 是 CPU 硬件机制（总线锁 / 缓存锁），和软件层面的 “锁” 完全不是一个概念，不会造成线程阻塞。
+
+
+
+
